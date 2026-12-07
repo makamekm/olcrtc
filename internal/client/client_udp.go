@@ -5,13 +5,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/openlibrecommunity/olcrtc/internal/lanaccess"
 	"io"
 	"net"
+	"net/netip"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/openlibrecommunity/olcrtc/internal/lanaccess"
 	"github.com/openlibrecommunity/olcrtc/internal/logger"
 )
 
@@ -54,8 +56,28 @@ type udpRelaySession struct {
 	onClose     func(string)
 }
 
+// udpRelayAddresses keeps the default loopback relay. A SOCKS control connection
+// arriving over SSH can opt into a native UDP relay for one private LAN peer.
+func udpRelayAddresses(bindValue, peerValue string) (netip.Addr, netip.Addr, error) {
+	if bindValue == "" && peerValue == "" {
+		return netip.AddrFrom4([4]byte{127, 0, 0, 1}), netip.Addr{}, nil
+	}
+	bind, bindErr := netip.ParseAddr(bindValue)
+	peer, peerErr := netip.ParseAddr(peerValue)
+	if bindErr != nil || peerErr != nil || !bind.Is4() || !peer.Is4() || !bind.IsPrivate() || !peer.IsPrivate() || bind == peer {
+		return netip.Addr{}, netip.Addr{}, errors.New("SOCKS UDP LAN relay requires distinct private IPv4 bind and peer addresses")
+	}
+	return bind, peer, nil
+}
+
 func (c *Client) handleUDPAssociate(control net.Conn) {
-	udpConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	bind, allowedPeer, err := udpRelayAddresses(os.Getenv("OLCRTC_SOCKS_UDP_BIND_IP"), os.Getenv("OLCRTC_SOCKS_UDP_PEER_IP"))
+	if err != nil {
+		logger.Warnf("UDP associate: %v", err)
+		_, _ = control.Write(replyHostUnreachable())
+		return
+	}
+	udpConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IP(bind.AsSlice())})
 	if err != nil {
 		_, _ = control.Write(replyHostUnreachable())
 		return
@@ -63,7 +85,7 @@ func (c *Client) handleUDPAssociate(control net.Conn) {
 	defer func() { _ = udpConn.Close() }()
 
 	local := udpConn.LocalAddr().(*net.UDPAddr)
-	if _, err := control.Write(replyUDPAssociate(local.Port)); err != nil {
+	if _, err := control.Write(replyUDPAssociate(local.AddrPort())); err != nil {
 		return
 	}
 
@@ -94,6 +116,7 @@ func (c *Client) handleUDPAssociate(control net.Conn) {
 		}
 	}()
 
+	var lanPeer netip.AddrPort
 	buf := make([]byte, 64*1024)
 	for {
 		select {
@@ -105,6 +128,12 @@ func (c *Client) handleUDPAssociate(control net.Conn) {
 		if err != nil {
 			return
 		}
+		if allowedPeer.IsValid() {
+			peer := clientAddr.AddrPort()
+			if peer.Addr().Unmap() != allowedPeer || (lanPeer.IsValid() && peer != lanPeer) {
+				continue
+			}
+		}
 		packet := append([]byte(nil), buf[:n]...)
 		targetAddr, targetPort, payload, err := parseSocksUDPDatagram(packet)
 		if err != nil || len(payload) == 0 {
@@ -113,6 +142,9 @@ func (c *Client) handleUDPAssociate(control net.Conn) {
 		targetAddr, ok := normalizeUDPTarget(targetAddr, targetPort)
 		if !ok {
 			continue
+		}
+		if allowedPeer.IsValid() && !lanPeer.IsValid() {
+			lanPeer = clientAddr.AddrPort()
 		}
 		key := udpRelayKey(targetAddr, targetPort)
 
@@ -368,6 +400,8 @@ func buildSocksUDPDatagram(addr string, port int, payload []byte) []byte {
 	return packet
 }
 
-func replyUDPAssociate(port int) []byte {
-	return []byte{5, 0, 0, 1, 127, 0, 0, 1, byte(port >> 8), byte(port)}
+func replyUDPAssociate(local netip.AddrPort) []byte {
+	ip := local.Addr().Unmap().As4()
+	port := local.Port()
+	return []byte{5, 0, 0, 1, ip[0], ip[1], ip[2], ip[3], byte(port >> 8), byte(port)}
 }
