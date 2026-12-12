@@ -531,3 +531,36 @@ func TestBackToBackReconnectsBothReplaceSession(t *testing.T) {
 		t.Fatal("direct negotiation was not notified of the session change")
 	}
 }
+
+func TestSocks5UDPAssociateIPv6Hint(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		request []byte
+		addr    string
+		port    int
+		wantErr error
+	}{
+		{"unspecified", append([]byte{5, 3, 0, 4}, make([]byte, 18)...), "::", 0, nil},
+		{"client address", append(append([]byte{5, 3, 0, 4}, net.ParseIP("2001:db8::1")...), 0x12, 0x34), "2001:db8::1", 4660, nil},
+		{"short address", []byte{5, 3, 0, 4, 0, 0}, "", 0, io.ErrUnexpectedEOF},
+		{"short port", append([]byte{5, 3, 0, 4}, make([]byte, 17)...), "", 0, io.ErrUnexpectedEOF},
+		{"TCP still unsupported", []byte{5, 1, 0, 4}, "", 0, ErrUnsupportedAddressType},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			server, peer := net.Pipe()
+			defer server.Close()
+			_ = server.SetDeadline(time.Now().Add(2 * time.Second))
+			go func() {
+				defer peer.Close()
+				_, _ = peer.Write(tt.request)
+			}()
+			addr, port, cmd, err := (&Client{}).socks5Request(server)
+			if !errors.Is(err, tt.wantErr) {
+				t.Fatalf("error = %v, want %v", err, tt.wantErr)
+			}
+			if err == nil && (cmd != 3 || addr != tt.addr || port != tt.port) {
+				t.Fatalf("got cmd=%d addr=%q port=%d, want UDP ASSOCIATE %q port=%d", cmd, addr, port, tt.addr, tt.port)
+			}
+		})
+	}
+}

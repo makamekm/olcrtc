@@ -659,6 +659,17 @@ func (c *Client) socks5Request(conn net.Conn) (string, int, byte, error) {
 		return "", 0, 0, fmt.Errorf("%w: %d", ErrUnsupportedSOCKSCommand, header[1])
 	}
 
+	// The UDP ASSOCIATE address is a client hint, not a destination.
+	// sing-box may send [::] even for an IPv4 relay. Keep IPv6 CONNECT
+	// and datagram target handling unchanged.
+	if header[1] == 3 && header[3] == 4 {
+		var hint [net.IPv6len + 2]byte
+		if _, err := io.ReadFull(conn, hint[:]); err != nil {
+			return "", 0, 0, fmt.Errorf("read socks5 UDP IPv6 hint: %w", err)
+		}
+		return net.IP(hint[:net.IPv6len]).String(), int(binary.BigEndian.Uint16(hint[net.IPv6len:])), header[1], nil
+	}
+
 	addr, err := c.readSocks5Addr(conn, header[3])
 	if err != nil {
 		return "", 0, 0, err
